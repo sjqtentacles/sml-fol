@@ -1,0 +1,301 @@
+(*  test.sml — comprehensive test suite for sml-fol
+    Written BEFORE the implementation (TDD).
+
+    Covers:
+      1. Term parsing and pretty-printing (round-trip)
+      2. Formula parsing and pretty-printing (round-trip)
+      3. Free-variable extraction
+      4. Capture-avoiding substitution
+      5. NNF transformation
+      6. Prenex normal form
+      7. Skolemization vectors (reference)
+      8. CNF conversion
+      9. Tableau prover — propositional core (valid / refuted)
+     10. Tableau prover — first-order corpus (valid / unknown cap)
+     11. Resolution prover — propositional core
+     12. Resolution prover — first-order corpus
+     13. AGREEMENT: both engines agree on the validity corpus
+     14. Classic philosophical / logic corpora
+*)
+
+structure Tests =
+struct
+  open Harness
+
+  (* ------------------------------------------------------------------ helpers *)
+  fun sortStrings xs = ListMergeSort.sort (fn (a,b) => String.compare(a,b) = GREATER) xs
+
+  fun resultToString Fol.Valid   = "Valid"
+    | resultToString Fol.Refuted = "Refuted"
+    | resultToString Fol.Unknown = "Unknown"
+
+  fun checkResult name expected actual =
+    checkString name (resultToString expected, resultToString actual)
+
+  (* parse shorthand *)
+  val pf = Fol.parse
+  val pt = Fol.parseTerm
+
+  (* ------------------------------------------------------------------ 1. Term round-trip *)
+  fun testTermRoundTrip () =
+  ( section "Term round-trip"
+  ; check "variable x"        (Fol.prettyTerm (pt "x")          = "x")
+  ; check "constant a"        (Fol.prettyTerm (pt "a")          = "a")
+  ; check "f(x)"              (Fol.prettyTerm (pt "f(x)")        = "f(x)")
+  ; check "f(x,y)"            (Fol.prettyTerm (pt "f(x,y)")      = "f(x,y)")
+  ; check "g(f(x),y)"         (Fol.prettyTerm (pt "g(f(x),y)")  = "g(f(x),y)")
+  ; check "constant zero"     (Fol.prettyTerm (pt "zero")        = "zero")
+  )
+
+  (* ------------------------------------------------------------------ 2. Formula round-trip *)
+  fun testFormRoundTrip () =
+  ( section "Formula round-trip"
+  ; check "top"               (Fol.pretty (pf "true")           = "true")
+  ; check "bot"               (Fol.pretty (pf "false")          = "false")
+  ; check "pred P(x)"        (Fol.pretty (pf "P(x)")           = "P(x)")
+  ; check "eq t=s"            (Fol.pretty (pf "x = y")          = "x = y")
+  ; check "negation"          (Fol.pretty (pf "~P(x)")          = "~P(x)")
+  ; check "and"               (Fol.pretty (pf "P(x) & Q(y)")    = "P(x) & Q(y)")
+  ; check "or"                (Fol.pretty (pf "P(x) | Q(y)")    = "P(x) | Q(y)")
+  ; check "imp"               (Fol.pretty (pf "P(x) -> Q(y)")   = "P(x) -> Q(y)")
+  ; check "iff"               (Fol.pretty (pf "P(x) <-> Q(y)")  = "P(x) <-> Q(y)")
+  ; check "all"               (Fol.pretty (pf "all x. P(x)")    = "all x. P(x)")
+  ; check "ex"                (Fol.pretty (pf "ex x. P(x)")     = "ex x. P(x)")
+  ; check "nested quant"      (Fol.pretty (pf "all x. ex y. R(x,y)") = "all x. ex y. R(x,y)")
+  )
+
+  (* ------------------------------------------------------------------ 3. Free variables *)
+  fun testFreeVars () =
+  ( section "Free variables"
+  ; checkStringList "P(x,y)" (["x","y"], Fol.freeVars (pf "P(x,y)"))
+  ; checkStringList "all x. P(x,y)" (["y"], Fol.freeVars (pf "all x. P(x,y)"))
+  ; checkStringList "ex y. P(x,y)" (["x"], Fol.freeVars (pf "ex y. P(x,y)"))
+  ; checkStringList "closed" ([], Fol.freeVars (pf "all x. all y. R(x,y)"))
+  ; checkStringList "top has none" ([], Fol.freeVars (pf "true"))
+  )
+
+  (* ------------------------------------------------------------------ 4. Capture-avoiding substitution *)
+  fun testSubst () =
+  ( section "Capture-avoiding substitution"
+  (* substituting x->a in P(x) gives P(a) *)
+  ; check "simple subst"
+      (Fol.pretty (Fol.substForm "x" (pt "a") (pf "P(x)")) = "P(a)")
+  (* substituting x->y in (all y. P(x,y)) must rename bound y *)
+  ; let val result = Fol.substForm "x" (pt "y") (pf "all y. P(x,y)")
+        val s = Fol.pretty result
+    in  check "capture-avoid all" (s <> "all y. P(y,y)") end
+  (* substituting x->f(x) in (all x. Q(x)) — x is bound, no effect *)
+  ; check "bound not substituted"
+      (Fol.pretty (Fol.substForm "x" (pt "f(x)") (pf "all x. Q(x)"))
+       = "all x. Q(x)")
+  (* nested: substitute x->a in (all y. ex x. R(y,x)) — x bound, no effect *)
+  ; check "nested bound safe"
+      (Fol.pretty (Fol.substForm "x" (pt "a") (pf "all y. ex x. R(y,x)"))
+       = "all y. ex x. R(y,x)")
+  )
+
+  (* ------------------------------------------------------------------ 5. NNF *)
+  fun testNNF () =
+  ( section "NNF"
+  ; check "atom unchanged"    (Fol.pretty (Fol.toNNF (pf "P(x)")) = "P(x)")
+  ; check "neg atom"          (Fol.pretty (Fol.toNNF (pf "~P(x)")) = "~P(x)")
+  ; check "double neg"        (Fol.pretty (Fol.toNNF (pf "~~P(x)")) = "P(x)")
+  ; check "neg-and to or"     (Fol.pretty (Fol.toNNF (pf "~(P(x) & Q(x))"))
+                               = "~P(x) | ~Q(x)")
+  ; check "neg-or to and"     (Fol.pretty (Fol.toNNF (pf "~(P(x) | Q(x))"))
+                               = "~P(x) & ~Q(x)")
+  ; check "imp to or"         (Fol.pretty (Fol.toNNF (pf "P(x) -> Q(x)"))
+                               = "~P(x) | Q(x)")
+  ; check "neg-all to ex"     (Fol.pretty (Fol.toNNF (pf "~(all x. P(x))"))
+                               = "ex x. ~P(x)")
+  ; check "neg-ex to all"     (Fol.pretty (Fol.toNNF (pf "~(ex x. P(x))"))
+                               = "all x. ~P(x)")
+  )
+
+  (* ------------------------------------------------------------------ 6. Prenex *)
+  fun testPrenex () =
+  ( section "Prenex normal form"
+  (* purely propositional — no quantifiers added *)
+  ; check "prop prenex trivial"
+      (let val f = Fol.toPrenex (pf "P(a) & Q(b)")
+           val s = Fol.pretty f
+       in s = "P(a) & Q(b)" end)
+  (* single quantifier already prenex *)
+  ; check "already prenex"
+      (Fol.pretty (Fol.toPrenex (pf "all x. P(x)")) = "all x. P(x)")
+  (* quantifier should move to front *)
+  ; check "pull-all out of and"
+      (let val f   = Fol.toPrenex (pf "(all x. P(x)) & Q(a)")
+           val s   = Fol.pretty f
+       in  String.isPrefix "all " s end)
+  )
+
+  (* ------------------------------------------------------------------ 7. Skolemization reference vectors *)
+  fun testSkolem () =
+  ( section "Skolemization"
+  (* all x. P(x) → all x. P(x)  (no existential to remove) *)
+  ; let val f = Fol.skolemize (pf "all x. P(x)")
+    in  check "all-only unchanged" (Fol.pretty f = "all x. P(x)") end
+  (* ex x. P(x) → P(_sk0)  (Skolem constant) *)
+  ; let val s = Fol.pretty (Fol.skolemize (pf "ex x. P(x)"))
+    in  check "ex-only becomes constant" (s = "P(_sk0)") end
+  (* all x. ex y. R(x,y) → all x. R(x, _sk0(x))  (Skolem function) *)
+  ; let val s = Fol.pretty (Fol.skolemize (pf "all x. ex y. R(x,y)"))
+    in  check "exists under all becomes skolem fn"
+              (s = "all x. R(x,_sk0(x))") end
+  (* ex x. ex y. R(x,y) → R(_sk0, _sk1)  (two Skolem constants) *)
+  ; let val s = Fol.pretty (Fol.skolemize (pf "ex x. ex y. R(x,y)"))
+    in  check "two ex becomes two constants"
+              (s = "R(_sk0,_sk1)") end
+  )
+
+  (* ------------------------------------------------------------------ 8. CNF *)
+  fun testCNF () =
+  ( section "CNF of QF formulas"
+  ; let val clauses = Fol.toCNF (pf "P(a)")
+    in  checkInt "unit clause" (1, length clauses) end
+  ; let val clauses = Fol.toCNF (pf "P(a) & Q(b)")
+    in  checkInt "two unit clauses" (2, length clauses) end
+  ; let val clauses = Fol.toCNF (pf "P(a) | Q(b)")
+    in  checkInt "one binary clause" (1, length clauses)
+      ; checkInt "clause has 2 lits" (2, length (hd clauses)) end
+  ; let val clauses = Fol.toCNF (pf "(P(a) | Q(b)) & (R(c) | S(d))")
+    in  checkInt "two binary clauses" (2, length clauses) end
+  )
+
+  (* ------------------------------------------------------------------ 9. Tableau — propositional *)
+  fun testTableauxProp () =
+  ( section "Tableau: propositional core"
+  ; checkResult "taut P|~P"    Fol.Valid   (Fol.tableaux 1000 (pf "P(a) | ~P(a)"))
+  ; checkResult "taut P->P"    Fol.Valid   (Fol.tableaux 1000 (pf "P(a) -> P(a)"))
+  ; checkResult "taut (P->Q)->(~Q->~P)" Fol.Valid
+        (Fol.tableaux 1000 (pf "(P(a) -> Q(a)) -> (~Q(a) -> ~P(a))"))
+  ; checkResult "refuted P&~P" Fol.Refuted (Fol.tableaux 1000 (pf "P(a) & ~P(a)"))
+  ; checkResult "refuted false" Fol.Refuted (Fol.tableaux 1000 (pf "false"))
+  ; checkResult "valid true"   Fol.Valid   (Fol.tableaux 1000 (pf "true"))
+  )
+
+  (* ------------------------------------------------------------------ 10. Tableau — FOL *)
+  fun testTableauxFOL () =
+  ( section "Tableau: first-order"
+  (* ∀x. P(x) → P(a) *)
+  ; checkResult "all-elim"     Fol.Valid
+        (Fol.tableaux 2000 (pf "(all x. P(x)) -> P(a)"))
+  (* P(a) → ∃x. P(x) *)
+  ; checkResult "ex-intro"     Fol.Valid
+        (Fol.tableaux 2000 (pf "P(a) -> (ex x. P(x))"))
+  (* ∀x. (P(x) → Q(x)), ∀x. P(x) → ∀x. Q(x) *)
+  ; checkResult "barbara"      Fol.Valid
+        (Fol.tableaux 2000
+           (pf "(all x. (P(x) -> Q(x))) -> ((all x. P(x)) -> (all x. Q(x)))"))
+  (* equality reflexivity: ∀x. x=x *)
+  ; checkResult "eq-refl"      Fol.Valid
+        (Fol.tableaux 2000 (pf "all x. x = x"))
+  (* drinker paradox: ∃x. D(x) → ∀y. D(y) *)
+  ; checkResult "drinker"      Fol.Valid
+        (Fol.tableaux 5000
+           (pf "ex x. (D(x) -> (all y. D(y)))"))
+  (* ∃x.∀y. P(x,y) → ∀y.∃x. P(x,y) *)
+  ; checkResult "ex-all to all-ex" Fol.Valid
+        (Fol.tableaux 5000
+           (pf "(ex x. (all y. R(x,y))) -> (all y. (ex x. R(x,y)))"))
+  (* This direction does NOT hold *)
+  ; checkResult "all-ex NOT ex-all" Fol.Refuted
+        (Fol.tableaux 5000
+           (pf "(all y. (ex x. R(x,y))) -> (ex x. (all y. R(x,y)))"))
+  )
+
+  (* ------------------------------------------------------------------ 11. Resolution — propositional *)
+  fun testResolutionProp () =
+  ( section "Resolution: propositional core"
+  ; checkResult "taut P|~P"    Fol.Valid   (Fol.resolution 1000 (pf "P(a) | ~P(a)"))
+  ; checkResult "taut P->P"    Fol.Valid   (Fol.resolution 1000 (pf "P(a) -> P(a)"))
+  ; checkResult "taut contrapos" Fol.Valid
+        (Fol.resolution 1000 (pf "(P(a) -> Q(a)) -> (~Q(a) -> ~P(a))"))
+  ; checkResult "refuted P&~P" Fol.Refuted (Fol.resolution 1000 (pf "P(a) & ~P(a)"))
+  ; checkResult "refuted false" Fol.Refuted (Fol.resolution 1000 (pf "false"))
+  ; checkResult "valid true"   Fol.Valid   (Fol.resolution 1000 (pf "true"))
+  )
+
+  (* ------------------------------------------------------------------ 12. Resolution — FOL *)
+  fun testResolutionFOL () =
+  ( section "Resolution: first-order"
+  ; checkResult "all-elim"     Fol.Valid
+        (Fol.resolution 2000 (pf "(all x. P(x)) -> P(a)"))
+  ; checkResult "ex-intro"     Fol.Valid
+        (Fol.resolution 2000 (pf "P(a) -> (ex x. P(x))"))
+  ; checkResult "barbara"      Fol.Valid
+        (Fol.resolution 2000
+           (pf "(all x. (P(x) -> Q(x))) -> ((all x. P(x)) -> (all x. Q(x)))"))
+  ; checkResult "eq-refl"      Fol.Valid
+        (Fol.resolution 2000 (pf "all x. x = x"))
+  ; checkResult "drinker"      Fol.Valid
+        (Fol.resolution 5000
+           (pf "ex x. (D(x) -> (all y. D(y)))"))
+  ; checkResult "ex-all to all-ex" Fol.Valid
+        (Fol.resolution 5000
+           (pf "(ex x. (all y. R(x,y))) -> (all y. (ex x. R(x,y)))"))
+  )
+
+  (* ------------------------------------------------------------------ 13. Agreement corpus *)
+  fun testAgreement () =
+  ( section "Engine agreement (tableaux == resolution)"
+  ; let
+      val corpus =
+        [ "P(a) | ~P(a)"
+        , "P(a) -> P(a)"
+        , "(P(a) -> Q(a)) -> (~Q(a) -> ~P(a))"
+        , "P(a) & ~P(a)"
+        , "(all x. P(x)) -> P(a)"
+        , "P(a) -> (ex x. P(x))"
+        , "(all x. (P(x) -> Q(x))) -> ((all x. P(x)) -> (all x. Q(x)))"
+        , "all x. x = x"
+        , "ex x. (D(x) -> (all y. D(y)))"
+        , "(ex x. (all y. R(x,y))) -> (all y. (ex x. R(x,y)))"
+        ]
+      val cap = 5000
+      fun check1 s =
+        let val f = pf s
+            val rt = Fol.tableaux   cap f
+            val rr = Fol.resolution cap f
+        in  case (rt, rr) of
+              (Fol.Unknown, _) => check ("agree: " ^ s) true  (* both may be Unknown *)
+            | (_, Fol.Unknown) => check ("agree: " ^ s) true
+            | _ => checkResult ("agree: " ^ s) rt rr
+        end
+    in
+      List.app check1 corpus
+    end
+  )
+
+  (* ------------------------------------------------------------------ 14. isValid convenience *)
+  fun testIsValid () =
+  ( section "isValid convenience wrapper"
+  ; checkResult "tautology"    Fol.Valid   (Fol.isValid (pf "P(a) | ~P(a)"))
+  ; checkResult "contradiction" Fol.Refuted (Fol.isValid (pf "P(a) & ~P(a)"))
+  ; checkResult "barbara valid" Fol.Valid
+        (Fol.isValid
+           (pf "(all x. (P(x) -> Q(x))) -> ((all x. P(x)) -> (all x. Q(x)))"))
+  )
+
+  (* ------------------------------------------------------------------ main runner *)
+  fun runAll () =
+  ( testTermRoundTrip ()
+  ; testFormRoundTrip ()
+  ; testFreeVars ()
+  ; testSubst ()
+  ; testNNF ()
+  ; testPrenex ()
+  ; testSkolem ()
+  ; testCNF ()
+  ; testTableauxProp ()
+  ; testTableauxFOL ()
+  ; testResolutionProp ()
+  ; testResolutionFOL ()
+  ; testAgreement ()
+  ; testIsValid ()
+  ; Harness.run ()
+  )
+
+  val run = runAll
+end

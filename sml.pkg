@@ -1,0 +1,5 @@
+package github.com/sjqtentacles/sml-fol
+
+require {
+  github.com/sjqtentacles/sml-rewrite
+}
