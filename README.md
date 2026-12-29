@@ -59,7 +59,8 @@ application.
 
 The provers read a free variable as an arbitrary individual: `P(x) -> P(y)` is
 not valid, `(all x. P(x)) -> P(y)` is. `=` is true equality, and the domain is
-never empty. Both stop with `Unknown` once their step cap is used up.
+never empty. Both stop with `Unknown` once their step cap is used up; the cap is
+`maxSteps`, but at least `defaultCap` (10000) unless `maxSteps` is negative.
 
 ## API
 
@@ -205,14 +206,14 @@ lib/github.com/sjqtentacles/
 examples/
   demo.sml      parser, Skolemizer, isValid corpus, Drinker paradox
 test/
-  harness.sml / test.sml                     177 reference checks
+  harness.sml / test.sml                     191 reference checks
   entry.sml / main.sml
 tools/polybuild                              Poly/ML build wrapper
 ```
 
 ## Tests
 
-177 deterministic checks across 24 sections:
+191 deterministic checks across 24 sections:
 
 - **Term round-trip** (6): parsing and pretty-printing of variables, constants, and nested function applications.
 - **Formula round-trip** (12): all connectives, quantifiers, equality.
@@ -234,10 +235,10 @@ tools/polybuild                              Poly/ML build wrapper
 - **Free variables** in goals (10): read as universal.
 - **Equality** (24): symmetry, transitivity, congruence, non-theorems.
 - **Tableau instances** (6): compound terms, universals found late.
-- **Step cap** (4): bounds all branches together.
+- **Step cap** (16): bounds all branches together; small values still prove what they used to.
 - **Generated names** (7): kept apart from the input's.
 - **Lower-case constants** (10): `c()` round-trips; `parseTerm` rejects trailing input.
-- **Saturation** (8): resolution stops on non-theorems and at its cap.
+- **Saturation** (10): resolution stops on non-theorems, at its cap and on exploding terms.
 
 Run `make all-tests` to verify identical output under both compilers.
 

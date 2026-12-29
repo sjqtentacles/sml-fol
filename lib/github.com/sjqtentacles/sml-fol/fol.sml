@@ -552,6 +552,12 @@ struct
 
   val defaultCap = 10000
 
+  (* The number of inferences a prover may make. `maxSteps` once counted rounds
+     (resolution) or the length of a branch (tableaux), so callers pass small
+     values that stood for a lot of work: allow at least defaultCap. *)
+  fun budget maxSteps =
+    if maxSteps < 0 then 0 else Int.max (maxSteps, defaultCap)
+
   (* ------------------------------------------------------------------ shared by both provers *)
 
   (* A formula is valid iff its universal closure is, so free variables stand
@@ -697,9 +703,10 @@ struct
     end
 
   (* One proof attempt for a closed formula to be refuted. `steps` counts over
-     all branches, and a large literal counts for more than one. An existential gets a fresh constant; with `reuse` the terms
-     at hand are tried as witnesses first, which finds finite counter-models
-     where fresh constants alone would go on for ever. *)
+     all branches, and a large literal counts for more than one. An existential
+     gets a fresh constant; with `reuse` the terms at hand are tried as
+     witnesses first, which finds finite counter-models where fresh constants
+     alone would go on for ever. *)
   fun tableau maxSteps reuse goal =
     let
       val used = funSyms goal
@@ -798,8 +805,9 @@ struct
 
   fun tableaux maxSteps f =
     let val goal = Not (close f)
-    in case tableau maxSteps false goal of
-         Unknown => tableau maxSteps true goal
+        val limit = budget maxSteps
+    in case tableau limit false goal of
+         Unknown => tableau limit true goal
        | r => r
     end
 
@@ -992,13 +1000,22 @@ struct
          | LESS => Option.map (fn l' => Node (l', d, r)) (insertClause c l)
          | GREATER => Option.map (fn r' => Node (l, d, r')) (insertClause c r))
 
-  fun clauseSize c =
+  (* The number of symbols in a clause. Once over `limit` the count stops, as a
+     unifier can stand for exponentially large terms. *)
+  fun clauseSize limit c =
     let
-      fun lit (Pred (_, args)) = List.foldl (fn (t, n) => n + Rewrite.size t) 1 args
-        | lit (Eq (t1, t2)) = 1 + Rewrite.size t1 + Rewrite.size t2
-        | lit (Not l) = lit l
-        | lit _ = 1
-    in List.foldl (fn (l, n) => n + lit l) 0 c end
+      fun term (t, n) =
+        if n > limit then n
+        else case t of
+               Rewrite.Var _ => n + 1
+             | Rewrite.App (_, args) => List.foldl term (n + 1) args
+      fun lit (l, n) =
+        case l of
+          Pred (_, args) => List.foldl term (n + 1) args
+        | Eq (t1, t2) => term (t2, term (t1, n + 1))
+        | Not l' => lit (l', n)
+        | _ => n + 1
+    in List.foldl lit 0 c end
 
   (* the number of clauses toCNF makes of a formula in NNF; a real, as it can be
      exponential in the size of the formula *)
@@ -1008,7 +1025,9 @@ struct
 
   (* The resolution procedure. Of the clauses waiting, the smallest (then the
      oldest) is combined with itself and with all clauses combined before. Every
-     initial clause and every inference counts as one step. *)
+     initial clause and every inference counts as one step, a large one as
+     more. A clause far larger than the initial ones is dropped; the search is
+     then incomplete, and running out of clauses no longer means Refuted. *)
   fun resolution maxSteps f =
     let
       fun stripAll (All (_, f1)) = stripAll f1
@@ -1017,42 +1036,58 @@ struct
 
       exception Proved
       exception OutOfSteps
+      val limit = budget maxSteps
       val steps = ref 0
       fun tick () =
-        if !steps >= maxSteps then raise OutOfSteps else steps := !steps + 1
+        if !steps >= limit then raise OutOfSteps else steps := !steps + 1
 
       fun enqueue (n, c) [] = [(n, c)]
         | enqueue (n, c) ((m, d) :: rest) =
             if n < m then (n, c) :: (m, d) :: rest
             else (m, d) :: enqueue (n, c) rest
 
-      fun add (raw, (seen, waiting)) =
-        ( tick ()
-        ; case simplifyClauseOpt raw of
-            NONE => (seen, waiting)
-          | SOME [] => raise Proved
-          | SOME c =>
-              (case insertClause c seen of
-                 NONE => (seen, waiting)
-               | SOME seen' => (seen', enqueue (clauseSize c, c) waiting)) )
+      val dropped = ref false
+      fun add sizeLimit (raw, (seen, waiting)) =
+        let val size = clauseSize sizeLimit raw
+        in
+          tick ();
+          if size > sizeLimit then (dropped := true; (seen, waiting))
+          else
+            ( steps := !steps + size div 50
+            ; case simplifyClauseOpt raw of
+                NONE => (seen, waiting)
+              | SOME [] => raise Proved
+              | SOME c =>
+                  (case insertClause c seen of
+                     NONE => (seen, waiting)
+                   | SOME seen' =>
+                       (seen', enqueue (clauseSize sizeLimit c, c) waiting)) )
+        end
 
       fun rename c =
         List.map (mapLit (fn t =>
           Rewrite.apply (List.map (fn x => (x, Rewrite.Var ("y" ^ x)))
                                   (termFreeVars t)) t)) c
 
-      fun loop _ (_, []) = Refuted
-        | loop active (seen, (_, c) :: waiting) =
+      fun loop _ _ (_, []) = if !dropped then Unknown else Refuted
+        | loop sizeLimit active (seen, (_, c) :: waiting) =
             let
               val active' = rename c :: active
+              val add = add sizeLimit
               val st = List.foldl add (seen, waiting) (factor c @ resolveEq c)
               fun combine (d, st) =
                 List.foldl add st
                   (resolveTwo c d @ paramodulate c d @ paramodulate d c)
-            in loop active' (List.foldl combine st active') end
+            in loop sizeLimit active' (List.foldl combine st active') end
     in
-      (if clauseCount matrix > real maxSteps then Unknown
-       else loop [] (List.foldl add (Empty, []) (toCNF matrix)))
+      (if clauseCount matrix > real limit then Unknown
+       else
+         let
+           val clauses = toCNF matrix
+           val largest = List.foldl Int.max 0
+                           (List.map (clauseSize 100000000) clauses)
+           val sizeLimit = 1000 + 4 * largest
+         in loop sizeLimit [] (List.foldl (add sizeLimit) (Empty, []) clauses) end)
       handle Proved => Valid | OutOfSteps => Unknown
     end
 

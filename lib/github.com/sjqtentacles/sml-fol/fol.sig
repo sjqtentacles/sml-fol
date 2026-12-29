@@ -95,7 +95,9 @@ sig
   val substForm  : string -> term -> form -> form
 
   (* ------------------------------------------------------------------ result type *)
-  (* Both provers are bounded and may time-out on the cap. *)
+  (* Both provers are bounded and may time-out on the cap. A maxSteps from 0 to
+     defaultCap allows defaultCap steps, a larger one that many, a negative one
+     none (the answer is then Unknown). *)
   datatype result = Valid | Refuted | Unknown
 
   (* ------------------------------------------------------------------ tableau prover *)
@@ -106,9 +108,9 @@ sig
   (* Analytic tableaux: universals are instantiated with the ground terms of
      their branch, and branches are closed modulo their equations.
      `tableaux maxSteps form` returns Valid if a closed tableau is found within
-     maxSteps steps (counted over all branches), Refuted if a finite
+     the step cap (counted over all branches), Refuted if a finite
      counter-model is found, Unknown if the cap is hit first. Where the cap is
-     hit a second pass, also of maxSteps steps, looks for a counter-model by
+     hit a second pass, with the same cap, looks for a counter-model by
      using existing terms as witnesses. *)
   val tableaux   : int -> form -> result
 
@@ -116,7 +118,8 @@ sig
   (* Resolution refutation: NNF -> prenex -> Skolemize -> CNF clauses ->
      binary resolution + factoring + paramodulation + equality resolution.
      Returns Valid (refutation found) / Refuted (saturated without one) /
-     Unknown (cap). Every initial clause and every inference is one step. *)
+     Unknown (cap, or saturated only up to a bound on clause size). Every
+     initial clause and every inference is one step, a large one more. *)
   val resolution : int -> form -> result
 
   (* ------------------------------------------------------------------ combined interface *)

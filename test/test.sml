@@ -358,6 +358,11 @@ struct
   ; checkBoth Fol.defaultCap Fol.Valid   "(P <-> Q) <-> (Q <-> P)"
   ; checkResult "isValid of a non-theorem" Fol.Refuted
       (Fol.isValid (pf "(all x. (P(x) -> Q(x))) -> (all x. Q(x))"))
+  (* self-resolution squares the size of the terms here *)
+  ; List.app (fn s =>
+      checkResult ("large terms: " ^ s) Fol.Unknown (Fol.resolution 1500 (pf s)))
+      [ "((all y. R(v,B)) -> u = u) <-> (ex z. ex x. R(z,F(x)))"
+      , "~((ex z. P(z)) <-> ~(ex y. ex x. R(x,F(y))))" ]
   ; checkResult "resolution stops at its cap" Fol.Unknown
       (Fol.resolution 100 (pf "(all x. (P(x) -> P(F(x)))) & P(A) -> P(B)"))
   )
@@ -375,19 +380,29 @@ struct
     (* P0 | Q0, P1 | Q1, ... -> R: every branch stays open until the last *)
     fun conj g n = String.concatWith " & " (List.tabulate (n, g))
     fun i2s i = Int.toString i
-    val wide = conj (fn i => "(P" ^ i2s i ^ " | Q" ^ i2s i ^ ")") 8
+    fun wideOf n = conj (fn i => "(P" ^ i2s i ^ " | Q" ^ i2s i ^ ")") n
                ^ " & ~R & R0 & (R0 -> R) -> false"
+    val wide = wideOf 8
     (* a strict order without a last element: every counter-model is infinite *)
     val order = "~((all x. ~R(x,x)) & (all x. ex y. R(x,y)) & "
                 ^ "(all x. all y. all z. (R(x,y) & R(y,z) -> R(x,z))))"
   in
     section "Tableau step cap"
   ; checkResult "cap bounds all branches together" Fol.Unknown
-      (Fol.tableaux 100 (pf wide))
+      (Fol.tableaux 100 (pf (wideOf 16)))
+  ; checkResult "a small cap still proves it" Fol.Valid (Fol.tableaux 100 (pf wide))
   ; checkResult "same with a larger cap" Fol.Valid (Fol.tableaux 10000 (pf wide))
   ; checkResult "no finite counter-model -> Unknown" Fol.Unknown
       (Fol.tableaux 2000 (pf order))
-  ; checkResult "cap 0" Fol.Unknown (Fol.tableaux 0 (pf "true"))
+  ; checkResult "negative cap" Fol.Unknown (Fol.tableaux ~1 (pf "true"))
+  ; checkResult "negative cap, resolution" Fol.Unknown (Fol.resolution ~1 (pf "P -> P"))
+  ; checkBoth 0 Fol.Valid "true"
+  (* resolution's cap once counted rounds, tableaux' the length of a branch *)
+  ; checkBoth 3 Fol.Valid "((P -> Q) -> P) -> P"
+  ; checkBoth 5 Fol.Valid
+      "(all x. (P(x) -> Q(x))) & (all x. (Q(x) -> R(x))) -> (all x. (P(x) -> R(x)))"
+  ; checkBoth 20 Fol.Valid "ex x. all y. all z. ((P(y) -> Q(z)) -> (P(x) -> Q(x)))"
+  ; checkBoth 1 Fol.Refuted "(all x. ex y. R(x,y)) -> (ex y. all x. R(x,y))"
   end
 
   fun testFreshNames () =
