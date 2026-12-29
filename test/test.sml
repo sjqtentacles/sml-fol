@@ -278,6 +278,143 @@ struct
            (pf "(all x. (P(x) -> Q(x))) -> ((all x. P(x)) -> (all x. Q(x)))"))
   )
 
+  (* ------------------------------------------------------------------ regressions *)
+
+  (* both engines give `expected`; `cap` steps each *)
+  fun checkBoth cap expected s =
+    ( checkResult ("tableaux: " ^ s) expected (Fol.tableaux cap (pf s))
+    ; checkResult ("resolution: " ^ s) expected (Fol.resolution cap (pf s)) )
+
+  fun testClauseSimplify () =
+  ( section "True and false literals in clauses"
+  ; checkBoth 1000 Fol.Refuted "true & P(A)"
+  ; checkBoth 1000 Fol.Refuted "ex x. ex y. (x = y & P(x))"
+  ; checkBoth 1000 Fol.Refuted "~(false | ~P(A))"
+  ; checkBoth 1000 Fol.Valid   "(false | P(A)) -> P(A)"
+  ; checkBoth 1000 Fol.Refuted "(A = A | P(A)) -> P(A)"
+  )
+
+  fun testRenameApart () =
+  ( section "Bound variables renamed apart"
+  ; checkBoth 5000 Fol.Refuted
+      "(ex x. P(x)) & (ex x. Q(x)) -> (ex x. (P(x) & Q(x)))"
+  ; checkBoth 5000 Fol.Valid
+      "(ex x. (P(x) & Q(x))) -> (ex x. P(x)) & (ex x. Q(x))"
+  ; checkString "prenex keeps a free variable free"
+      ("all x'. P(x) & R(x')",
+       Fol.pretty (Fol.toPrenex (pf "P(x) & (all x. R(x))")))
+  ; checkString "prenex, quantifiers under a connective"
+      ("all x. all x'. all x''. P(x) & (Q(x') & R(x''))",
+       Fol.pretty (Fol.toPrenex
+         (pf "(all x. P(x)) & ((all x. Q(x)) & (all x. R(x)))")))
+  ; checkString "prenex, new name avoids the names in use"
+      ("all x''. P(x) & R(x'',x')",
+       Fol.pretty (Fol.toPrenex (pf "P(x) & (all x. R(x,x'))")))
+  ; checkStringList "free in one part, bound in another"
+      (["x"], Fol.freeVars (pf "(all x. P(x)) & Q(x)"))
+  ; checkStringList "free in one part, bound in another (ex)"
+      (["x", "y"], Fol.freeVars (pf "(ex y. P(y)) -> R(x,y)"))
+  )
+
+  fun testUnifier () =
+  ( section "Unifier of argument lists"
+  ; checkBoth 1000 Fol.Refuted
+      "((all x. (P(x,x) -> Q(x))) & (all y. P(y,A))) -> Q(B)"
+  ; checkBoth 1000 Fol.Valid
+      "((all x. (P(x,x) -> Q(x))) & (all y. P(y,A))) -> Q(A)"
+  )
+
+  fun testFreeVarGoals () =
+  ( section "Free variables are universal"
+  ; checkBoth 1000 Fol.Refuted "P(x) -> P(y)"
+  ; checkBoth 1000 Fol.Refuted "P(a) -> P(b)"
+  ; checkBoth 1000 Fol.Refuted "x = y"
+  ; checkBoth 1000 Fol.Valid   "(all x. P(x)) -> P(y)"
+  ; checkBoth 1000 Fol.Refuted "(all x. P(x)) | ~P(x)"
+  )
+
+  fun testEquality () =
+  ( section "Equality"
+  ; List.app (checkBoth 1000 Fol.Valid)
+      [ "A = B -> B = A"
+      , "A = B & B = C -> A = C"
+      , "(A = B & P(A)) -> P(B)"
+      , "A = B -> F(A,C) = F(B,C)"
+      , "all x. all y. (x = y -> y = x)"
+      , "(all x. F(x) = x) -> F(F(A)) = A"
+      , "F(F(F(A))) = A & F(F(F(F(F(A))))) = A -> F(A) = A"
+      , "(all x. all y. x = y) -> (P(A) -> P(B))" ]
+  ; List.app (checkBoth 1000 Fol.Refuted)
+      [ "A = B"
+      , "A = B -> P(A)"
+      , "F(A) = F(B) -> A = B"
+      , "(P(A) & P(B)) -> A = B" ]
+  )
+
+  fun testSaturation () =
+  ( section "Resolution saturates"
+  ; checkBoth Fol.defaultCap Fol.Refuted "(all x. (P(x) -> Q(x))) -> (all x. Q(x))"
+  ; checkBoth Fol.defaultCap Fol.Refuted "(P <-> Q) <-> (~P -> Q)"
+  ; checkBoth Fol.defaultCap Fol.Valid   "(P <-> Q) <-> (Q <-> P)"
+  ; checkResult "isValid of a non-theorem" Fol.Refuted
+      (Fol.isValid (pf "(all x. (P(x) -> Q(x))) -> (all x. Q(x))"))
+  ; checkResult "resolution stops at its cap" Fol.Unknown
+      (Fol.resolution 100 (pf "(all x. (P(x) -> P(F(x)))) & P(A) -> P(B)"))
+  )
+
+  fun testInstances () =
+  ( section "Tableau instances"
+  ; checkBoth 2000 Fol.Valid "(all x. P(x)) -> P(F(A))"
+  ; checkBoth 2000 Fol.Valid "(all x. (P(x) -> P(F(x)))) & P(A) -> P(F(F(F(A))))"
+  ; checkBoth 5000 Fol.Valid
+      "(all x. (P(x) -> (all y. Q(y)))) -> (P(A) -> Q(B))"
+  )
+
+  fun testCap () =
+  let
+    (* P0 | Q0, P1 | Q1, ... -> R: every branch stays open until the last *)
+    fun conj g n = String.concatWith " & " (List.tabulate (n, g))
+    fun i2s i = Int.toString i
+    val wide = conj (fn i => "(P" ^ i2s i ^ " | Q" ^ i2s i ^ ")") 8
+               ^ " & ~R & R0 & (R0 -> R) -> false"
+    (* a strict order without a last element: every counter-model is infinite *)
+    val order = "~((all x. ~R(x,x)) & (all x. ex y. R(x,y)) & "
+                ^ "(all x. all y. all z. (R(x,y) & R(y,z) -> R(x,z))))"
+  in
+    section "Tableau step cap"
+  ; checkResult "cap bounds all branches together" Fol.Unknown
+      (Fol.tableaux 100 (pf wide))
+  ; checkResult "same with a larger cap" Fol.Valid (Fol.tableaux 10000 (pf wide))
+  ; checkResult "no finite counter-model -> Unknown" Fol.Unknown
+      (Fol.tableaux 2000 (pf order))
+  ; checkResult "cap 0" Fol.Unknown (Fol.tableaux 0 (pf "true"))
+  end
+
+  fun testFreshNames () =
+  ( section "Generated names avoid the input's"
+  ; checkBoth 1000 Fol.Refuted "~P(_sk0) -> ((ex x. P(x)) -> P(_sko0))"
+  ; checkBoth 1000 Fol.Refuted "(ex x. P(x)) -> P(_sk0)"
+  ; checkBoth 1000 Fol.Refuted "(ex x. P(x)) -> P(_sko0)"
+  ; checkString "skolemize skips _sk0"
+      ("P(_sk1) & Q(_sk0)", Fol.pretty (Fol.skolemize (pf "(ex x. P(x)) & Q(_sk0)")))
+  )
+
+  fun testLowerCaseConstants () =
+  let fun roundTrip s = Fol.parse (Fol.pretty (pf s)) = pf s in
+    section "Lower-case constants and trailing input"
+  ; checkString "c() prints with parentheses" ("P(c())", Fol.pretty (pf "P(c())"))
+  ; checkString "upper-case constant prints bare" ("P(C)", Fol.pretty (pf "P(C())"))
+  ; check "P(c()) round-trips" (roundTrip "P(c())")
+  ; check "f(c(),x) = c() round-trips" (roundTrip "f(c(),x) = c()")
+  ; check "c() = c() has equal sides"
+      (case pf "c() = c()" of Fol.Eq (s, t) => Rewrite.termEq s t | _ => false)
+  ; List.app (fn s =>
+      check ("parseTerm rejects " ^ s)
+        ((ignore (pt s); false) handle Fol.Parse _ => true))
+      ["F(A))", "x = y = z", "x y", ""]
+  ; checkString "parseTerm allows trailing blanks" ("F(A)", Fol.prettyTerm (pt "F(A)  "))
+  end
+
   (* ------------------------------------------------------------------ main runner *)
   fun runAll () =
   ( testTermRoundTrip ()
@@ -294,6 +431,16 @@ struct
   ; testResolutionFOL ()
   ; testAgreement ()
   ; testIsValid ()
+  ; testClauseSimplify ()
+  ; testRenameApart ()
+  ; testUnifier ()
+  ; testFreeVarGoals ()
+  ; testEquality ()
+  ; testInstances ()
+  ; testCap ()
+  ; testFreshNames ()
+  ; testLowerCaseConstants ()
+  ; testSaturation ()
   ; Harness.run ()
   )
 

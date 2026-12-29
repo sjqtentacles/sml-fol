@@ -4,8 +4,8 @@
 
 A **first-order logic** library in pure Standard ML: parser, pretty-printer,
 capture-avoiding substitution, Skolemization, and two independent validity
-provers — analytic free-variable tableaux and resolution refutation — that
-must agree on every input.
+provers — analytic tableaux and resolution refutation, both with equality —
+that must not contradict each other on any input.
 
 Terms reuse the `Rewrite.term` type from the vendored
 [`sml-rewrite`](https://github.com/sjqtentacles/sml-rewrite) library, giving
@@ -53,8 +53,13 @@ Loosest to tightest binding:
 | `t = s`       | equality             |
 | `true`/`false`| top / bottom         |
 
-Variables start with a lower-case letter; constants and function symbols start
-with upper-case (or are declared via `App`). `f(x,y)` is a function application.
+A bare name that starts with a lower-case letter is a variable, any other bare
+name is a constant; `c()` is a constant whatever its case. `f(x,y)` is a function
+application.
+
+The provers read a free variable as an arbitrary individual: `P(x) -> P(y)` is
+not valid, `(all x. P(x)) -> P(y)` is. `=` is true equality, and the domain is
+never empty. Both stop with `Unknown` once their step cap is used up.
 
 ## API
 
@@ -200,14 +205,14 @@ lib/github.com/sjqtentacles/
 examples/
   demo.sml      parser, Skolemizer, isValid corpus, Drinker paradox
 test/
-  harness.sml / test.sml                     85 reference checks
+  harness.sml / test.sml                     177 reference checks
   entry.sml / main.sml
 tools/polybuild                              Poly/ML build wrapper
 ```
 
 ## Tests
 
-85 deterministic checks across 14 sections:
+177 deterministic checks across 24 sections:
 
 - **Term round-trip** (6): parsing and pretty-printing of variables, constants, and nested function applications.
 - **Formula round-trip** (12): all connectives, quantifiers, equality.
@@ -223,6 +228,16 @@ tools/polybuild                              Poly/ML build wrapper
 - **Resolution FOL** (6): all FOL validity corpus.
 - **Engine agreement** (10): both provers agree on a 10-formula corpus.
 - **isValid** (3): convenience wrapper.
+- **Clause literals** (10): `true`, `false` and `t = t` in clauses.
+- **Renaming apart** (9): quantifiers pulled out without capture, `freeVars`.
+- **Unifier of argument lists** (4): repeated variables.
+- **Free variables** in goals (10): read as universal.
+- **Equality** (24): symmetry, transitivity, congruence, non-theorems.
+- **Tableau instances** (6): compound terms, universals found late.
+- **Step cap** (4): bounds all branches together.
+- **Generated names** (7): kept apart from the input's.
+- **Lower-case constants** (10): `c()` round-trips; `parseTerm` rejects trailing input.
+- **Saturation** (8): resolution stops on non-theorems and at its cap.
 
 Run `make all-tests` to verify identical output under both compilers.
 
