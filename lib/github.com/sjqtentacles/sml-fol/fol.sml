@@ -50,7 +50,9 @@ struct
   fun prettyTerm t =
     case t of
       Rewrite.Var x => x
-    | Rewrite.App (f, []) => f
+    | Rewrite.App (f, []) =>
+        (* a bare lower-case name would read back as a variable *)
+        if f <> "" andalso Char.isLower (String.sub (f, 0)) then f ^ "()" else f
     | Rewrite.App (f, args) =>
         f ^ "(" ^ String.concatWith "," (List.map prettyTerm args) ^ ")"
 
@@ -97,8 +99,8 @@ struct
     | Or  (f1, f2) => freeVarsAcc f1 (freeVarsAcc f2 acc)
     | Imp (f1, f2) => freeVarsAcc f1 (freeVarsAcc f2 acc)
     | Iff (f1, f2) => freeVarsAcc f1 (freeVarsAcc f2 acc)
-    | All (x, f1) => List.filter (fn v => v <> x) (freeVarsAcc f1 acc)
-    | Ex  (x, f1) => List.filter (fn v => v <> x) (freeVarsAcc f1 acc)
+    | All (x, f1) => List.filter (fn v => v <> x) (freeVarsAcc f1 []) @ acc
+    | Ex  (x, f1) => List.filter (fn v => v <> x) (freeVarsAcc f1 []) @ acc
 
   fun freeVars f = sortUniq (freeVarsAcc f [])
 
@@ -240,7 +242,9 @@ struct
 
   fun parseTerm s =
     let val r = ref (tokenize s)
-    in parseTerm' r end
+        val t = parseTerm' r
+    in if peek r = TEOF then t
+       else raise Parse ("trailing input: " ^ prettyTerm t) end
 
   (* parse a formula — recursive descent *)
   (* iff -> imp -> or -> and -> unary -> atom *)
@@ -311,15 +315,12 @@ struct
              (* either pred application or function term in equality *)
              (eat r;
               if peek r = TRParen then
-                (* 0-ary: could be pred or const; treat as pred if cap, const if lc *)
+                (* 0-ary: a constant if '=' follows, else a predicate *)
                 (eat r;
-                 let val t0 = if Char.isLower c then Rewrite.Var s
-                              else Rewrite.App (s, [])
-                 in if peek r = TEq
-                    then (eat r; let val t2 = parseTerm' r in Eq (t0, t2) end)
-                    else if Char.isLower c
-                         then (* treat lc() as pred with 0 args *) Pred (s, [])
-                         else Pred (s, []) end)
+                 if peek r = TEq
+                 then (eat r; let val t2 = parseTerm' r
+                              in Eq (Rewrite.App (s, []), t2) end)
+                 else Pred (s, []))
               else
                 let
                   val t1 = parseTerm' r
@@ -382,40 +383,48 @@ struct
 
   (* ------------------------------------------------------------------ Prenex normal form *)
 
-  (* Pull quantifiers out of a formula. We rename bound variables to avoid
-     capture when pulling through connectives. Uses a counter for fresh names. *)
-
-  fun allBound f =
+  (* every variable name in f, free or bound *)
+  fun allNames f =
     case f of
-      All (x, f1) => x :: allBound f1
-    | Ex  (x, f1) => x :: allBound f1
+      Pred (_, args) => List.concat (List.map termFreeVars args)
+    | Eq (t1, t2) => termFreeVars t1 @ termFreeVars t2
+    | Not f1 => allNames f1
+    | And (f1, f2) => allNames f1 @ allNames f2
+    | Or  (f1, f2) => allNames f1 @ allNames f2
+    | Imp (f1, f2) => allNames f1 @ allNames f2
+    | Iff (f1, f2) => allNames f1 @ allNames f2
+    | All (x, f1) => x :: allNames f1
+    | Ex  (x, f1) => x :: allNames f1
     | _ => []
 
-  (* rename all bound variables in f to avoid names in 'avoid' *)
-  fun renameBound avoid counter f =
-    case f of
-      All (x, f1) =>
-        if List.exists (fn v => v = x) avoid then
-          let val x' = "_pn" ^ Int.toString (!counter)
-              val _ = counter := !counter + 1
-              val f1' = substForm x (Rewrite.Var x') f1
-          in All (x', renameBound avoid counter f1') end
-        else All (x, renameBound avoid counter f1)
-    | Ex  (x, f1) =>
-        if List.exists (fn v => v = x) avoid then
-          let val x' = "_pn" ^ Int.toString (!counter)
-              val _ = counter := !counter + 1
-              val f1' = substForm x (Rewrite.Var x') f1
-          in Ex (x', renameBound avoid counter f1') end
-        else Ex (x, renameBound avoid counter f1)
-    | Not f1 => Not (renameBound avoid counter f1)
-    | And (f1, f2) => And (renameBound avoid counter f1, renameBound avoid counter f2)
-    | Or  (f1, f2) => Or  (renameBound avoid counter f1, renameBound avoid counter f2)
-    | Imp (f1, f2) => Imp (renameBound avoid counter f1, renameBound avoid counter f2)
-    | Iff (f1, f2) => Iff (renameBound avoid counter f1, renameBound avoid counter f2)
-    | _ => f
+  (* Rename bound variables apart: afterwards no two quantifiers bind the same
+     name and none binds a free variable of f, so quantifiers can be pulled out
+     without capture. The first use of a name is kept; later ones get primes. *)
+  fun renameApart f =
+    let
+      val names = sortUniq (allNames f)
+      val taken = ref (freeVars f)
+      fun fresh x =
+        let val x' = if List.exists (fn v => v = x) (!taken)
+                     then freshen (x ^ "'") (!taken @ names) else x
+        in taken := x' :: !taken; x' end
+      fun bind env x = let val x' = fresh x in (x', (x, Rewrite.Var x') :: env) end
+      (* env: bound name -> new name, innermost first *)
+      fun go env f =
+        case f of
+          Pred (p, args) => Pred (p, List.map (Rewrite.apply env) args)
+        | Eq (t1, t2) => Eq (Rewrite.apply env t1, Rewrite.apply env t2)
+        | Not f1 => Not (go env f1)
+        | And (f1, f2) => let val g1 = go env f1 in And (g1, go env f2) end
+        | Or  (f1, f2) => let val g1 = go env f1 in Or  (g1, go env f2) end
+        | Imp (f1, f2) => let val g1 = go env f1 in Imp (g1, go env f2) end
+        | Iff (f1, f2) => let val g1 = go env f1 in Iff (g1, go env f2) end
+        | All (x, f1) => let val (x', env') = bind env x in All (x', go env' f1) end
+        | Ex  (x, f1) => let val (x', env') = bind env x in Ex  (x', go env' f1) end
+        | _ => f
+    in go [] f end
 
-  (* pull all quantifiers out front; input should be in NNF for best results *)
+  (* pull all quantifiers out front; input must be in NNF and renamed apart *)
   fun prenexPull f =
     case f of
       All (x, f1) => let val (qs, matrix) = prenexPull f1
@@ -423,21 +432,12 @@ struct
     | Ex  (x, f1) => let val (qs, matrix) = prenexPull f1
                      in ((false, x) :: qs, matrix) end
     | And (f1, f2) =>
-        let
-          val counter = ref 0
-          (* rename f2's bound vars to not clash with f1's *)
-          val bound1 = allBound f1
-          val f2r = renameBound bound1 counter f2
-          val (qs1, m1) = prenexPull f1
-          val (qs2, m2) = prenexPull f2r
+        let val (qs1, m1) = prenexPull f1
+            val (qs2, m2) = prenexPull f2
         in (qs1 @ qs2, And (m1, m2)) end
     | Or  (f1, f2) =>
-        let
-          val counter = ref 0
-          val bound1 = allBound f1
-          val f2r = renameBound bound1 counter f2
-          val (qs1, m1) = prenexPull f1
-          val (qs2, m2) = prenexPull f2r
+        let val (qs1, m1) = prenexPull f1
+            val (qs2, m2) = prenexPull f2
         in (qs1 @ qs2, Or (m1, m2)) end
     | Not f1 =>
         let val (qs, m) = prenexPull f1
@@ -449,22 +449,49 @@ struct
     | buildPrefix ((false, x) :: qs) m = Ex  (x, buildPrefix qs m)
 
   fun toPrenex f =
-    let val f' = toNNF f
+    let val f' = renameApart (toNNF f)
         val (qs, m) = prenexPull f'
     in buildPrefix qs m end
 
   (* ------------------------------------------------------------------ Skolemization *)
 
+  (* the function and constant symbols of a formula *)
+  fun funSyms f =
+    let
+      fun inTerm (Rewrite.Var _) = []
+        | inTerm (Rewrite.App (g, args)) = g :: List.concat (List.map inTerm args)
+      fun go f =
+        case f of
+          Pred (_, args) => List.concat (List.map inTerm args)
+        | Eq (t1, t2) => inTerm t1 @ inTerm t2
+        | Not f1 => go f1
+        | And (f1, f2) => go f1 @ go f2
+        | Or  (f1, f2) => go f1 @ go f2
+        | Imp (f1, f2) => go f1 @ go f2
+        | Iff (f1, f2) => go f1 @ go f2
+        | All (_, f1) => go f1
+        | Ex  (_, f1) => go f1
+        | _ => []
+    in sortUniq (go f) end
+
+  (* the next generated symbol pfx<n>, skipping the symbols in `used` *)
+  fun freshSym used pfx counter =
+    let val name = pfx ^ Int.toString (!counter)
+    in counter := !counter + 1
+     ; if List.exists (fn s => s = name) used
+       then freshSym used pfx counter else name
+    end
+
   fun skolemize f =
     let
+      val used = funSyms f
       val counter = ref 0
       fun sk univVars f =
         case f of
           All (x, f1) => All (x, sk (univVars @ [x]) f1)
         | Ex  (x, f1) =>
             let
-              val skSym = "_sk" ^ Int.toString (!counter)
-              val _ = counter := !counter + 1
+              val skSym = freshSym used "_sk" counter
               val skTerm = if null univVars
                            then Rewrite.App (skSym, [])
                            else Rewrite.App (skSym, List.map Rewrite.Var univVars)
@@ -525,475 +552,543 @@ struct
 
   val defaultCap = 10000
 
+  (* The number of inferences a prover may make. `maxSteps` once counted rounds
+     (resolution) or the length of a branch (tableaux), so callers pass small
+     values that stood for a lot of work: allow at least defaultCap. *)
+  fun budget maxSteps =
+    if maxSteps < 0 then 0 else Int.max (maxSteps, defaultCap)
+
+  (* ------------------------------------------------------------------ shared by both provers *)
+
+  (* A formula is valid iff its universal closure is, so free variables stand
+     for arbitrary individuals. *)
+  fun close f = List.foldr All f (freeVars f)
+
+  (* Total order on terms: size, then symbol, then arguments left to right.
+     On ground terms it is well-founded and stable under contexts. `cmpVar`
+     orders variable names. *)
+  fun cmpTerm cmpVar (t1, t2) =
+    case (t1, t2) of
+      (Rewrite.Var x, Rewrite.Var y) => cmpVar (x, y)
+    | (Rewrite.Var _, _) => LESS
+    | (_, Rewrite.Var _) => GREATER
+    | (Rewrite.App (f, args1), Rewrite.App (g, args2)) =>
+        (case Int.compare (Rewrite.size t1, Rewrite.size t2) of
+           EQUAL => (case String.compare (f, g) of
+                       EQUAL => cmpTerms cmpVar (args1, args2)
+                     | ord => ord)
+         | ord => ord)
+  and cmpTerms _ ([], []) = EQUAL
+    | cmpTerms _ ([], _) = LESS
+    | cmpTerms _ (_, []) = GREATER
+    | cmpTerms cmpVar (t1 :: ts1, t2 :: ts2) =
+        (case cmpTerm cmpVar (t1, t2) of
+           EQUAL => cmpTerms cmpVar (ts1, ts2)
+         | ord => ord)
+
   (* ------------------------------------------------------------------ tableau prover *)
-  (* Free-variable analytic tableaux with unification for closure.
-     We negate the goal and look for a refutation (closed tableau). *)
+  (* We negate the closed goal and look for a refutation (closed tableau).
+     Universals are instantiated with the ground terms of their branch, one term
+     at a time and every universal in turn. Equality is built in: the positive
+     equations of a branch are kept as a convergent ground rewrite system, and
+     every literal is kept in normal form.
 
-  (* A literal is an atom or its negation *)
-  fun isAtom (Pred _) = true
-    | isAtom (Eq _)   = true
-    | isAtom Top      = true
-    | isAtom Bot      = true
-    | isAtom _        = false
+     When nothing is left to do on an open branch, its terms (up to its
+     equations) are the domain of a counter-model. *)
 
-  fun isLiteral (Not f) = isAtom f
-    | isLiteral f = isAtom f
+  type rules = (term * term) list
+  type branch =
+    { rules : rules            (* from the positive equations *)
+    , pos   : form list        (* true atoms, normalized, without equations *)
+    , neg   : form list        (* false atoms, normalized *)
+    , terms : term list        (* ground terms so far, newest first *)
+    , count : int              (* length of terms *)
+    , univs : (string * form * int) list }   (* All (x, f), terms used so far *)
 
-  (* apply a Rewrite substitution to all terms in a formula *)
-  fun applySubstToTerm s t = Rewrite.apply s t
+  fun termEq t1 t2 = Rewrite.termEq t1 t2
 
-  fun applySubstToForm s f =
-    case f of
-      Pred (p, args) => Pred (p, List.map (Rewrite.apply s) args)
-    | Eq (t1, t2) => Eq (Rewrite.apply s t1, Rewrite.apply s t2)
-    | Not f1 => Not (applySubstToForm s f1)
-    | And (f1, f2) => And (applySubstToForm s f1, applySubstToForm s f2)
-    | Or  (f1, f2) => Or  (applySubstToForm s f1, applySubstToForm s f2)
-    | All (x, f1) => All (x, applySubstToForm s f1)
-    | Ex  (x, f1) => Ex  (x, applySubstToForm s f1)
-    | _ => f
-
-  fun applySubstToForms s fs = List.map (applySubstToForm s) fs
-
-  (* Get the atom from a literal (strip leading Not) *)
-  fun atomOf (Not f) = f
-    | atomOf f = f
-
-  (* A branch is a list of formulas (the signed tableau approach flattened). *)
-  (* We work with a list of formulas to be proved (negated goal style). *)
-
-  (* complementary: p and ~p, or ~p and p, or t=t and ~(t=t) etc. *)
-  (* We try to unify the atoms of two complementary literals *)
-  fun complementaryLits lit1 lit2 =
-    case (lit1, lit2) of
-      (f, Not g) => if isAtom f andalso isAtom g then tryUnifyAtoms f g else NONE
-    | (Not f, g) => if isAtom f andalso isAtom g then tryUnifyAtoms f g else NONE
-    | (Top, Bot) => SOME []
-    | (Bot, Top) => SOME []
-    | _ => NONE
-
-  and tryUnifyAtoms a1 a2 =
-    case (a1, a2) of
-      (Pred (p1, args1), Pred (p2, args2)) =>
-        if p1 = p2 andalso length args1 = length args2 then
-          unifyTermLists args1 args2 []
-        else NONE
-    | (Eq (s1, t1), Eq (s2, t2)) =>
-        (case Rewrite.unify s1 s2 of
-           NONE => NONE
-         | SOME s => case Rewrite.unify (Rewrite.apply s t1) (Rewrite.apply s t2) of
-                       NONE => NONE
-                     | SOME s2 => SOME (s @ s2))
-    | (Top, Top) => SOME []
-    | (Bot, Bot) => SOME []
-    | _ => NONE
-
-  and unifyTermLists [] [] s = SOME s
-    | unifyTermLists (a :: as_) (b :: bs) s =
-        (case Rewrite.unify (Rewrite.apply s a) (Rewrite.apply s b) of
-           NONE => NONE
-         | SOME s' => unifyTermLists as_ bs (s @ s'))
-    | unifyTermLists _ _ _ = NONE
-
-  (* Try to close a branch by finding two complementary literals.
-     Also closes immediately if a literal is directly false:
-       Bot, Not Top, Not (Eq(t,t)) where t unifies with itself (trivial), etc. *)
-  fun isDirectlyFalse (Bot) = true
-    | isDirectlyFalse (Not Top) = true
-    | isDirectlyFalse (Not (Eq (t1, t2))) =
-        (case Rewrite.unify t1 t2 of SOME _ => true | NONE => false)
-    | isDirectlyFalse _ = false
-
-  fun tryClose [] = NONE
-    | tryClose (lit :: rest) =
-        if isDirectlyFalse lit then SOME []
-        else
-          let
-            fun findComp [] = NONE
-              | findComp (l2 :: ls) =
-                  case complementaryLits lit l2 of
-                    SOME s => SOME s
-                  | NONE => findComp ls
-          in
-            case findComp rest of
-              SOME s => SOME s
-            | NONE => tryClose rest
+  fun normTerm (rules : rules) t =
+    if null rules then t
+    else
+      case t of
+        Rewrite.Var _ => t
+      | Rewrite.App (f, args) =>
+          let val t' = Rewrite.App (f, List.map (normTerm rules) args)
+          in case List.find (fn (l, _) => termEq l t') rules of
+               SOME (_, r) => normTerm rules r
+             | NONE => t'
           end
 
-  (* Tableau expansion:
-     Branch is a list of formulas. We expand step by step.
-     Returns: SOME [] if branch is closed, NONE if saturated open *)
+  fun contains l t =
+    termEq l t orelse
+    (case t of Rewrite.App (_, args) => List.exists (contains l) args
+             | _ => false)
 
-  (* The main tableau function works on a list of "open branches".
-     Each branch is a list of formulas (still to expand or check). *)
+  (* Add ground equations, keeping the rules convergent. Also returns the new
+     left-hand sides. *)
+  fun addEqs [] (rules : rules, added) = (rules, added)
+    | addEqs ((s, t) :: rest) (rules, added) =
+        let
+          val s' = normTerm rules s
+          val t' = normTerm rules t
+          fun add (l, r) =
+            let val (old, keep) = List.partition (fn (l', _) => contains l l') rules
+            in addEqs (old @ rest) ((l, r) :: keep, l :: added) end
+        in
+          case cmpTerm String.compare (s', t') of
+            EQUAL => addEqs rest (rules, added)
+          | GREATER => add (s', t')
+          | LESS => add (t', s')
+        end
 
-  (* We implement a simple depth-first tableau with a step counter.
-     formulas is the current branch to expand.
-     lits is the accumulated literals on this branch (already expanded).
-     univ is list of All(x,F) formulas for re-instantiation.
-     counter is a ref for fresh variable names. *)
+  fun normAtom rules (Pred (p, args)) = Pred (p, List.map (normTerm rules) args)
+    | normAtom rules (Eq (t1, t2)) = Eq (normTerm rules t1, normTerm rules t2)
+    | normAtom _ f = f
 
-  fun tableau maxSteps formulas =
+  fun atomEq (Pred (p, args1)) (Pred (q, args2)) =
+        p = q andalso termEq (Rewrite.App ("", args1)) (Rewrite.App ("", args2))
+    | atomEq (Eq (s1, t1)) (Eq (s2, t2)) = termEq s1 s2 andalso termEq t1 t2
+    | atomEq _ _ = false
+
+  fun atomTerms (Pred (_, args)) = args
+    | atomTerms (Eq (t1, t2)) = [t1, t2]
+    | atomTerms _ = []
+
+  fun atomIn a atoms = List.exists (atomEq a) atoms
+
+  fun addTerm (t, (terms, count)) =
+    if List.exists (termEq t) terms then (terms, count)
+    else
+      let
+        val (terms, count) =
+          case t of Rewrite.App (_, args) => List.foldl addTerm (terms, count) args
+                  | _ => (terms, count)
+      in (t :: terms, count + 1) end
+
+  (* Add a ground literal to a branch; NONE if that closes it. *)
+  fun addLit ({rules, pos, neg, terms, count, univs} : branch) (isPos, atom) =
     let
-      val counter = ref 0
-      fun freshConst pfx = let val n = !counter
-                           in counter := n + 1; Rewrite.App (pfx ^ Int.toString n, []) end
-
-      (* Collect all App terms (ground terms / constants) from a formula *)
-      fun groundTermsInTerm (Rewrite.Var _) = []
-        | groundTermsInTerm (Rewrite.App (f, args)) =
-            Rewrite.App (f, args) :: List.concat (List.map groundTermsInTerm args)
-
-      fun groundTermsInForm f =
-        case f of
-          Pred (_, args) => List.concat (List.map groundTermsInTerm args)
-        | Eq (t1, t2) => groundTermsInTerm t1 @ groundTermsInTerm t2
-        | Not f1 => groundTermsInForm f1
-        | And (f1, f2) => groundTermsInForm f1 @ groundTermsInForm f2
-        | Or  (f1, f2) => groundTermsInForm f1 @ groundTermsInForm f2
-        | Imp (f1, f2) => groundTermsInForm f1 @ groundTermsInForm f2
-        | Iff (f1, f2) => groundTermsInForm f1 @ groundTermsInForm f2
-        | All (_, f1) => groundTermsInForm f1
-        | Ex  (_, f1) => groundTermsInForm f1
-        | _ => []
-
-      fun groundTermsInForms fs = List.concat (List.map groundTermsInForm fs)
-
-      fun termName (Rewrite.App (f, _)) = f
-        | termName _ = ""
-
-      fun uniqueTerms ts =
-        let val names = sortUniq (List.map termName ts)
-        in List.map (fn n => Rewrite.App (n, [])) names end
-
-      (* returns Valid if branch closes, Refuted if saturates open, Unknown if cap *)
-      (* univs: list of (var, formula) for universals awaiting re-instantiation *)
-      (* seenGround: ground terms seen on this branch so far *)
-      (* lastGround: ground terms seen at last saturation point *)
-      (* depth: remaining re-instantiation rounds before giving up *)
-      fun expand steps lits queue univs seenGround lastGround depth =
-        if steps > maxSteps then Unknown
-        else
-          case tryClose lits of
-            SOME _ => Valid
-          | NONE =>
-              case queue of
-                [] =>
-                  (* Saturated. Re-instantiate universals with any NEW ground terms. *)
-                  let val allGround = uniqueTerms (groundTermsInForms lits @ seenGround)
-                      val newGround = List.filter (fn t =>
-                        not (List.exists (fn s => termName s = termName t) lastGround)) allGround
-                  in
-                    if null univs then Refuted
-                    else if null newGround orelse depth <= 0 then
-                      (* No new ground terms or depth limit reached — saturated *)
-                      Refuted
-                    else
-                      let val newForms = List.concat (List.map (fn (x, f) =>
-                            List.map (fn c => substForm x c f) newGround) univs)
-                      in expand (steps + 1) lits newForms univs allGround allGround (depth - 1) end
-                  end
-                | f :: rest =>
-                    if isDirectlyFalse f then Valid
-                    else
-                    case f of
-                      Top => expand (steps + 1) lits rest univs seenGround lastGround depth
-                    | Bot => Valid
-                    | Not Top => Valid
-                    | Not Bot => expand (steps + 1) lits rest univs seenGround lastGround depth
-                    | Not (Not f1) => expand (steps + 1) lits (f1 :: rest) univs seenGround lastGround depth
-                    | And (f1, f2) => expand (steps + 1) lits (f1 :: f2 :: rest) univs seenGround lastGround depth
-                    | Not (Or (f1, f2)) => expand (steps + 1) lits (Not f1 :: Not f2 :: rest) univs seenGround lastGround depth
-                    | Not (Imp (f1, f2)) => expand (steps + 1) lits (f1 :: Not f2 :: rest) univs seenGround lastGround depth
-                    | Or (f1, f2) =>
-                        (case expand (steps + 1) lits (f1 :: rest) univs seenGround lastGround depth of
-                           Valid => expand (steps + 1) lits (f2 :: rest) univs seenGround lastGround depth
-                         | Refuted => Refuted
-                         | Unknown => Unknown)
-                    | Imp (f1, f2) =>
-                        (case expand (steps + 1) lits (Not f1 :: rest) univs seenGround lastGround depth of
-                           Valid => expand (steps + 1) lits (f2 :: rest) univs seenGround lastGround depth
-                         | Refuted => Refuted
-                         | Unknown => Unknown)
-                    | Not (And (f1, f2)) =>
-                        (case expand (steps + 1) lits (Not f1 :: rest) univs seenGround lastGround depth of
-                           Valid => expand (steps + 1) lits (Not f2 :: rest) univs seenGround lastGround depth
-                         | Refuted => Refuted
-                         | Unknown => Unknown)
-                    | Iff (f1, f2) =>
-                        (case expand (steps + 1) lits (And (f1, f2) :: rest) univs seenGround lastGround depth of
-                           Valid => expand (steps + 1) lits (And (Not f1, Not f2) :: rest) univs seenGround lastGround depth
-                         | Refuted => Refuted
-                         | Unknown => Unknown)
-                    | Not (Iff (f1, f2)) =>
-                        (case expand (steps + 1) lits (And (f1, Not f2) :: rest) univs seenGround lastGround depth of
-                           Valid => expand (steps + 1) lits (And (Not f1, f2) :: rest) univs seenGround lastGround depth
-                         | Refuted => Refuted
-                         | Unknown => Unknown)
-                    (* Universal: instantiate with a fresh constant, keep for re-instantiation *)
-                    | All (x, f1) =>
-                        let val c = freshConst "_vu"
-                            val inst = substForm x c f1
-                            val sg' = c :: seenGround
-                        in expand (steps + 1) lits (inst :: rest) ((x, f1) :: univs) sg' lastGround depth end
-                    | Not (Ex (x, f1)) =>
-                        let val c = freshConst "_vu"
-                            val inst = Not (substForm x c f1)
-                            val sg' = c :: seenGround
-                        in expand (steps + 1) lits (inst :: rest) ((x, Not f1) :: univs) sg' lastGround depth end
-                    (* Existential: fresh Skolem constant *)
-                    | Ex (x, f1) =>
-                        let val c = freshConst "_sko"
-                            val inst = substForm x c f1
-                            val sg' = c :: seenGround
-                        in expand (steps + 1) lits (inst :: rest) univs sg' lastGround depth end
-                    | Not (All (x, f1)) =>
-                        let val c = freshConst "_sko"
-                            val inst = Not (substForm x c f1)
-                            val sg' = c :: seenGround
-                        in expand (steps + 1) lits (inst :: rest) univs sg' lastGround depth end
-                    | lit =>
-                        let val lits' = lit :: lits
-                            val gt = groundTermsInForm lit
-                            val sg' = gt @ seenGround
-                        in expand (steps + 1) lits' rest univs sg' lastGround depth end
-
-      val negGoal = Not formulas
-      (* depth = number of allowed re-instantiation rounds.
-         4 rounds suffice for the test corpus.
-         If depth is exhausted without closure, return Refuted. *)
-      val initDepth = 4
+      val (terms, count) =
+        List.foldl addTerm (terms, count) (atomTerms atom)
+      fun branch (rules, pos, neg) =
+        SOME ({ rules = rules, pos = pos, neg = neg
+              , terms = terms, count = count, univs = univs } : branch)
+      fun trivial (Eq (t1, t2)) = termEq t1 t2
+        | trivial _ = false
+      fun insert a atoms = if atomIn a atoms then atoms else a :: atoms
+      val a = normAtom rules atom
     in
-      case expand 0 [] [negGoal] [] [] [] initDepth of
-        Valid   => Valid
-      | Refuted => Refuted
-      | Unknown => Unknown
+      case (isPos, a) of
+        (true,  Bot) => NONE
+      | (false, Top) => NONE
+      | (true,  Top) => branch (rules, pos, neg)
+      | (false, Bot) => branch (rules, pos, neg)
+      | (true,  Eq (t1, t2)) =>
+          if termEq t1 t2 then branch (rules, pos, neg)
+          else
+            let
+              val (rules', added) = addEqs [(t1, t2)] (rules, [])
+              fun norm a =
+                if List.exists (fn l => List.exists (contains l) (atomTerms a)) added
+                then normAtom rules' a else a
+              val pos' = List.map norm pos
+              val neg' = List.map norm neg
+            in
+              if List.exists (fn n => trivial n orelse atomIn n pos') neg'
+              then NONE else branch (rules', pos', neg')
+            end
+      | (true,  _) => if atomIn a neg then NONE else branch (rules, insert a pos, neg)
+      | (false, _) => if trivial a orelse atomIn a pos then NONE
+                      else branch (rules, pos, insert a neg)
     end
 
-  fun tableaux maxSteps f = tableau maxSteps f
+  (* One proof attempt for a closed formula to be refuted. `steps` counts over
+     all branches, and a large literal counts for more than one. An existential
+     gets a fresh constant; with `reuse` the terms at hand are tried as
+     witnesses first, which finds finite counter-models where fresh constants
+     alone would go on for ever. *)
+  fun tableau maxSteps reuse goal =
+    let
+      val used = funSyms goal
+      val counter = ref 0
+      fun freshConst pfx = Rewrite.App (freshSym used pfx counter, [])
+      val steps = ref 0
+
+      (* queue: formulas to expand; splits: pending two-way branchings, done
+         only when the queue is empty *)
+      fun expand (br : branch) queue splits =
+        if !steps >= maxSteps then Unknown
+        else
+          ( steps := !steps + 1
+          ; case queue of
+              f :: rest => expandForm br f rest splits
+            | [] =>
+                case splits of
+                  (f1, f2) :: splits' =>
+                    (case expand br [f1] splits' of
+                       Valid => expand br [f2] splits'
+                     | r => r)
+                | [] => instantiate br )
+
+      and expandForm br f rest splits =
+        let
+          fun split (f1, f2) = expand br rest (splits @ [(f1, f2)])
+          fun literal (isPos, atom) =
+            ( steps := !steps + Rewrite.size (Rewrite.App ("", atomTerms atom)) div 10
+            ; case addLit br (isPos, atom) of
+                NONE => Valid
+              | SOME br' => expand br' rest splits )
+        in
+          case f of
+            And (f1, f2) => expand br (f1 :: f2 :: rest) splits
+          | Or  (f1, f2) => split (f1, f2)
+          | Imp (f1, f2) => split (Not f1, f2)
+          | Iff (f1, f2) => split (And (f1, f2), And (Not f1, Not f2))
+          | All (x, f1) =>
+              let val {rules, pos, neg, terms, count, univs} = br
+              in expand { rules = rules, pos = pos, neg = neg, terms = terms
+                        , count = count, univs = univs @ [(x, f1, 0)] } rest splits end
+          | Ex  (x, f1) =>
+              let
+                fun new () =
+                  expand br (substForm x (freshConst "_sko") f1 :: rest) splits
+                fun try [] = new ()
+                  | try (t :: ts) =
+                      (case expand br (substForm x t f1 :: rest) splits of
+                         Refuted => Refuted
+                       | _ => try ts)
+              in if reuse then try (List.rev (#terms br)) else new () end
+          | Not (Not f1) => expand br (f1 :: rest) splits
+          | Not (And (f1, f2)) => split (Not f1, Not f2)
+          | Not (Or  (f1, f2)) => expand br (Not f1 :: Not f2 :: rest) splits
+          | Not (Imp (f1, f2)) => expand br (f1 :: Not f2 :: rest) splits
+          | Not (Iff (f1, f2)) => split (And (f1, Not f2), And (Not f1, f2))
+          | Not (All (x, f1)) => expand br (Ex  (x, Not f1) :: rest) splits
+          | Not (Ex  (x, f1)) => expand br (All (x, Not f1) :: rest) splits
+          | Not atom => literal (false, atom)
+          | atom => literal (true, atom)
+        end
+
+      (* Give the first universal that has not seen every term its next one, and
+         move it to the back. Refuted when there is none: the branch is
+         saturated. *)
+      and instantiate (br as {rules, pos, neg, terms, count, univs} : branch) =
+        let
+          fun with' (terms, count, univs) =
+            { rules = rules, pos = pos, neg = neg
+            , terms = terms, count = count, univs = univs }
+          fun pick _ [] = Refuted
+            | pick front ((u as (x, f1, k)) :: rest) =
+                if k >= count then pick (u :: front) rest
+                else
+                  let
+                    val t = List.nth (terms, count - 1 - k)
+                    val univs = List.revAppend (front, rest @ [(x, f1, k + 1)])
+                    val n = normTerm rules t
+                  in
+                    if termEq n t
+                    then expand (with' (terms, count, univs)) [substForm x t f1] []
+                    else
+                      (* the equal, smaller term n takes the place of t *)
+                      let val (terms, count) = addTerm (n, (terms, count))
+                      in expand (with' (terms, count, univs)) [] [] end
+                  end
+        in
+          if null univs then Refuted
+          else if count = 0 then expand (with' ([freshConst "_vu"], 1, univs)) [] []
+          else pick [] univs
+        end
+    in
+      expand { rules = [], pos = [], neg = [], terms = [], count = 0, univs = [] }
+        [goal] []
+    end
+
+  fun tableaux maxSteps f =
+    let val goal = Not (close f)
+        val limit = budget maxSteps
+    in case tableau limit false goal of
+         Unknown => tableau limit true goal
+       | r => r
+    end
 
 
   (* ------------------------------------------------------------------ resolution prover *)
-  (* 1. Negate input
+  (* 1. Close and negate the input
      2. NNF -> prenex -> Skolemize -> CNF
-     3. Binary resolution + factoring until empty clause or saturation *)
+     3. Binary resolution, factoring, paramodulation and equality resolution
+        until the empty clause or saturation
 
-  (* A clause is a list of literals (form). Each literal is Pred/Eq/Not(Pred)/Not(Eq)/Top/Bot *)
+     A clause is a list of literals: Pred/Eq/Not(Pred)/Not(Eq)/Top/Bot, all its
+     variables universally quantified. *)
 
-  (* Rename all free variables in a clause with a prefix to avoid clashes *)
-  fun renameFreeInTerm pfx (Rewrite.Var x) = Rewrite.Var (pfx ^ x)
-    | renameFreeInTerm pfx (Rewrite.App (f, args)) =
-        Rewrite.App (f, List.map (renameFreeInTerm pfx) args)
-
-  fun renameFreeInForm pfx f =
-    case f of
-      Pred (p, args) => Pred (p, List.map (renameFreeInTerm pfx) args)
-    | Eq (t1, t2) => Eq (renameFreeInTerm pfx t1, renameFreeInTerm pfx t2)
-    | Not f1 => Not (renameFreeInForm pfx f1)
-    | _ => f
-
-  fun renameClause pfx = List.map (renameFreeInForm pfx)
-
-  (* Negate a literal *)
-  fun negateLit (Not f) = f
-    | negateLit f = Not f
-
-  (* Get the atom of a literal *)
-  fun litAtom (Not f) = f
-    | litAtom f = f
-
-  (* Check if two literals are complementary and return mgu if so *)
-  fun complementaryRes l1 l2 =
-    case (l1, l2) of
-      (Not f, g) => tryUnifyAtoms f g
-    | (f, Not g) => tryUnifyAtoms f g
-    | _ => NONE
-
-  (* Apply substitution to a clause *)
-  fun applySubstClause s = List.map (applySubstToForm s)
-
-  (* Resolve clause c1 at literal i against clause c2 at literal j *)
-  fun resolveAt c1 i c2 j =
+  fun cmpLit cmpVar (l1, l2) =
     let
-      val l1 = List.nth (c1, i)
-      val l2 = List.nth (c2, j)
+      fun rank (Pred _) = 0
+        | rank (Eq _) = 1
+        | rank (Not (Pred _)) = 2
+        | rank _ = 3
+      fun parts (Pred (p, args)) = (p, args)
+        | parts (Eq (t1, t2)) = ("", [t1, t2])
+        | parts (Not f) = parts f
+        | parts _ = ("", [])
+      val (p, args1) = parts l1
+      val (q, args2) = parts l2
     in
-      case complementaryRes l1 l2 of
-        NONE => NONE
-      | SOME s =>
-          let
-            fun remove lst idx = List.map #2 (List.filter (fn (k, _) => k <> idx) (List.tabulate (length lst, fn k => (k, List.nth(lst,k)))))
-            val c1' = remove c1 i
-            val c2' = remove c2 j
-            val resolvent = applySubstClause s (c1' @ c2')
-          in SOME resolvent end
+      case Int.compare (rank l1, rank l2) of
+        EQUAL => (case String.compare (p, q) of
+                    EQUAL => cmpTerms cmpVar (args1, args2)
+                  | ord => ord)
+      | ord => ord
     end
 
-  (* Generate all resolvents between two clauses *)
-  fun resolveTwo c1 c2 =
-    let
-      val n1 = length c1
-      val n2 = length c2
-      val results = ref []
-      val _ = List.app (fn i =>
-                List.app (fn j =>
-                  case resolveAt c1 i c2 j of
-                    NONE => ()
-                  | SOME r => results := r :: !results)
-                (List.tabulate (n2, fn k => k)))
-              (List.tabulate (n1, fn k => k))
-    in !results end
+  fun cmpClause ([], []) = EQUAL
+    | cmpClause ([], _) = LESS
+    | cmpClause (_, []) = GREATER
+    | cmpClause (l1 :: c1, l2 :: c2) =
+        (case cmpLit String.compare (l1, l2) of
+           EQUAL => cmpClause (c1, c2)
+         | ord => ord)
 
-  (* Factoring: merge two identical (after unification) literals in a clause *)
+  (* sort, orient equations, and drop repeated literals *)
+  fun sortLits cmpVar c =
+    let
+      fun orient (Eq (t1, t2)) =
+            if cmpTerm cmpVar (t1, t2) = GREATER then Eq (t2, t1) else Eq (t1, t2)
+        | orient (Not f) = Not (orient f)
+        | orient f = f
+      fun ins (l, []) = [l]
+        | ins (l, m :: ms) =
+            (case cmpLit cmpVar (l, m) of
+               LESS => l :: m :: ms
+             | EQUAL => if cmpLit String.compare (l, m) = EQUAL then m :: ms
+                        else m :: ins (l, ms)
+             | GREATER => m :: ins (l, ms))
+    in List.foldl ins [] (List.map orient c) end
+
+  fun mapLit f (Pred (p, args)) = Pred (p, List.map f args)
+    | mapLit f (Eq (t1, t2)) = Eq (f t1, f t2)
+    | mapLit f (Not l) = Not (mapLit f l)
+    | mapLit _ l = l
+
+  fun applySubstClause s = List.map (mapLit (Rewrite.apply s))
+
+  (* Rename the variables of a clause to x0, x1, ... in order of occurrence,
+     after sorting its literals with all variables taken as equal. Clauses that
+     differ only in variable names then coincide (or, where that sort leaves
+     ties, fall into finitely many forms), so saturation is noticed. *)
+  fun canonical c =
+    let
+      val c1 = sortLits (fn _ => EQUAL) c
+      fun vars (Pred (_, args)) = List.concat (List.map termFreeVars args)
+        | vars (Eq (t1, t2)) = termFreeVars t1 @ termFreeVars t2
+        | vars (Not l) = vars l
+        | vars _ = []
+      fun number (x, (s, n)) =
+        if List.exists (fn (y, _) => y = x) s then (s, n)
+        else ((x, Rewrite.Var ("x" ^ Int.toString n)) :: s, n + 1)
+      val (s, _) = List.foldl number ([], 0) (List.concat (List.map vars c1))
+    in sortLits String.compare (applySubstClause s c1) end
+
+  (* Drop literals that are false in every model; NONE if the clause is true in
+     every model. *)
+  fun simplifyClauseOpt clause =
+    let
+      fun isTrue Top = true
+        | isTrue (Not Bot) = true
+        | isTrue (Eq (t1, t2)) = termEq t1 t2
+        | isTrue _ = false
+      fun isFalse Bot = true
+        | isFalse (Not f) = isTrue f
+        | isFalse _ = false
+      val c = canonical (List.filter (not o isFalse) clause)
+      fun hasNegation (Not _) = false
+        | hasNegation l =
+            List.exists (fn m => cmpLit String.compare (Not l, m) = EQUAL) c
+    in
+      if List.exists isTrue clause orelse List.exists hasNegation c then NONE
+      else SOME c
+    end
+
+  (* most general unifier of two argument lists *)
+  fun unifyArgs args1 args2 =
+    Rewrite.unify (Rewrite.App ("", args1)) (Rewrite.App ("", args2))
+
+  fun unifyAtoms (Pred (p, args1)) (Pred (q, args2)) =
+        if p = q then unifyArgs args1 args2 else NONE
+    | unifyAtoms _ _ = NONE
+
+  (* each element with the list of the others *)
+  fun picks [] = []
+    | picks (x :: xs) = (x, xs) :: List.map (fn (y, ys) => (y, x :: ys)) (picks xs)
+
+  (* all binary resolvents of two clauses without common variables *)
+  fun resolveTwo c1 c2 =
+    List.concat (List.map (fn (l1, rest1) =>
+      List.mapPartial (fn (l2, rest2) =>
+        let val mgu = case (l1, l2) of
+                        (Not _, Not _) => NONE
+                      | (Not a, b) => unifyAtoms a b
+                      | (a, Not b) => unifyAtoms a b
+                      | _ => NONE
+        in Option.map (fn s => applySubstClause s (rest1 @ rest2)) mgu end)
+      (picks c2)) (picks c1))
+
+  (* the subterms of a term that are not variables, each with a function that
+     puts another term in its place *)
+  fun holes (Rewrite.Var _) = []
+    | holes (t as Rewrite.App (f, args)) =
+        (t, fn u => u)
+        :: List.map (fn (u, put) => (u, fn v => Rewrite.App (f, put v))) (holesIn args)
+  and holesIn [] = []
+    | holesIn (t :: ts) =
+        List.map (fn (u, put) => (u, fn v => put v :: ts)) (holes t)
+        @ List.map (fn (u, put) => (u, fn v => t :: put v)) (holesIn ts)
+
+  fun holesLit (Pred (p, args)) =
+        List.map (fn (u, put) => (u, fn v => Pred (p, put v))) (holesIn args)
+    | holesLit (Eq (t1, t2)) =
+        List.map (fn (u, put) => (u, fn v => Eq (put v, t2))) (holes t1)
+        @ List.map (fn (u, put) => (u, fn v => Eq (t1, put v))) (holes t2)
+    | holesLit (Not l) =
+        List.map (fn (u, put) => (u, fn v => Not (put v))) (holesLit l)
+    | holesLit _ = []
+
+  (* paramodulation: replace equals by equals in c2 with the equations of c1 *)
+  fun paramodulate c1 c2 =
+    let
+      fun use rest1 (l, r) =
+        List.concat (List.map (fn (l2, rest2) =>
+          List.mapPartial (fn (u, put) =>
+            Option.map (fn s => applySubstClause s (put r :: rest1 @ rest2))
+              (Rewrite.unify l u))
+          (holesLit l2)) (picks c2))
+    in
+      List.concat (List.map (fn (Eq (t1, t2), rest1) =>
+                                   use rest1 (t1, t2) @ use rest1 (t2, t1)
+                              | _ => [])
+        (picks c1))
+    end
+
+  (* factors: two literals of the same sign made equal *)
   fun factor c =
     let
-      val n = length c
-      val results = ref []
-      val _ = List.app (fn i =>
-                List.app (fn j =>
-                  if i >= j then ()
-                  else
-                    let val li = List.nth (c, i)
-                        val lj = List.nth (c, j)
-                    in
-                      case tryUnifyAtoms (litAtom li) (litAtom lj) of
-                        NONE => ()
-                      | SOME s =>
-                          (* Only factor if same polarity *)
-                          (case (li, lj) of
-                             (Not _, Not _) =>
-                               let val c' = List.map #2 (List.filter (fn (k, _) => k <> j) (List.tabulate (length c, fn k => (k, List.nth(c,k)))))
-                               in results := applySubstClause s c' :: !results end
-                           | (Not _, _) => ()
-                           | (_, Not _) => ()
-                           | _ =>
-                               let val c' = List.map #2 (List.filter (fn (k, _) => k <> j) (List.tabulate (length c, fn k => (k, List.nth(c,k)))))
-                               in results := applySubstClause s c' :: !results end)
-                    end)
-                (List.tabulate (n, fn k => k)))
-              (List.tabulate (n, fn k => k))
-    in !results end
+      fun mgus (Not a, Not b) = mgus (a, b)
+        | mgus (Eq (s1, t1), Eq (s2, t2)) =
+            List.mapPartial (fn x => x)
+              [unifyArgs [s1, t1] [s2, t2], unifyArgs [s1, t1] [t2, s2]]
+        | mgus (a, b) = (case unifyAtoms a b of SOME s => [s] | NONE => [])
+      fun go [] = []
+        | go (l :: ls) =
+            List.concat (List.map (fn m => mgus (l, m)) ls) @ go ls
+    in List.map (fn s => applySubstClause s c) (go c) end
 
-  (* Check if clause is a tautology (contains both p and ~p for some p) *)
-  fun isTautClause c =
-    List.exists (fn l1 =>
-      List.exists (fn l2 => case complementaryRes l1 l2 of SOME _ => true | NONE => false) c)
-    c
+  (* equality resolution: drop ~(s = t) by unifying s and t *)
+  fun resolveEq c =
+    List.mapPartial (fn (Not (Eq (t1, t2)), rest) =>
+                           Option.map (fn s => applySubstClause s rest)
+                             (Rewrite.unify t1 t2)
+                      | _ => NONE)
+      (picks c)
 
-  (* Clause equality (syntactic, order-insensitive) *)
-  fun formEq f1 f2 = (pretty f1 = pretty f2)
-  fun sortForms fs =
-    List.foldl (fn (f, acc) =>
-      let val s = pretty f
-          fun ins [] = [f]
-            | ins (g :: gs) = if s <= pretty g then f :: g :: gs else g :: ins gs
-      in ins acc end) [] fs
-  fun clauseEq c1 c2 =
-    length c1 = length c2 andalso
-    ListPair.all (fn (a, b) => formEq a b)
-      (sortForms c1, sortForms c2)
+  (* the set of clauses met so far *)
+  datatype clauses = Empty | Node of clauses * form list * clauses
 
-  fun clauseIn c clauses = List.exists (clauseEq c) clauses
+  fun insertClause c Empty = SOME (Node (Empty, c, Empty))
+    | insertClause c (Node (l, d, r)) =
+        (case cmpClause (c, d) of
+           EQUAL => NONE
+         | LESS => Option.map (fn l' => Node (l', d, r)) (insertClause c l)
+         | GREATER => Option.map (fn r' => Node (l, d, r')) (insertClause c r))
 
-  (* Simplify a clause: 
-     - If clause contains a directly-false literal (Bot, Not(Eq(t,t)), Not Top),
-       the whole clause is unsatisfiable, return empty = contradiction.
-     - Remove tautological literals (Eq(t,t), Top) from the clause.
-     - If removing tautologies makes the clause empty, it was a tautology itself.
-       Return NONE to signal "this clause should be dropped (it's trivially true)". *)
-  fun simplifyClauseOpt clause =
-    if null clause then SOME []   (* empty clause = contradiction, preserve it *)
-    else
+  (* The number of symbols in a clause. Once over `limit` the count stops, as a
+     unifier can stand for exponentially large terms. *)
+  fun clauseSize limit c =
     let
-      fun isTrue' (Eq (t1, t2)) = (case Rewrite.unify t1 t2 of SOME _ => true | NONE => false)
-        | isTrue' Top = true
-        | isTrue' _ = false
-      fun isFalse' (Not (Eq (t1, t2))) = (case Rewrite.unify t1 t2 of SOME _ => true | NONE => false)
-        | isFalse' Bot = true
-        | isFalse' (Not Top) = true
-        | isFalse' _ = false
-    in
-      if List.exists isFalse' clause then SOME []   (* directly contradictory *)
-      else
-        let val c' = List.filter (fn l => not (isTrue' l)) clause
-        in if null c' then NONE   (* tautological clause, drop it *)
-           else SOME c'
-        end
-    end
+      fun term (t, n) =
+        if n > limit then n
+        else case t of
+               Rewrite.Var _ => n + 1
+             | Rewrite.App (_, args) => List.foldl term (n + 1) args
+      fun lit (l, n) =
+        case l of
+          Pred (_, args) => List.foldl term (n + 1) args
+        | Eq (t1, t2) => term (t2, term (t1, n + 1))
+        | Not l' => lit (l', n)
+        | _ => n + 1
+    in List.foldl lit 0 c end
 
-  fun simplifyClause clause =
-    case simplifyClauseOpt clause of
-      SOME c => c
-    | NONE => clause   (* keep tautological as-is (will be filtered later) *)
+  (* the number of clauses toCNF makes of a formula in NNF; a real, as it can be
+     exponential in the size of the formula *)
+  fun clauseCount (And (f1, f2)) = clauseCount f1 + clauseCount f2
+    | clauseCount (Or (f1, f2)) = clauseCount f1 * clauseCount f2
+    | clauseCount _ = 1.0
 
-  (* The resolution procedure *)
+  (* The resolution procedure. Of the clauses waiting, the smallest (then the
+     oldest) is combined with itself and with all clauses combined before. Every
+     initial clause and every inference counts as one step, a large one as
+     more. A clause far larger than the initial ones is dropped; the search is
+     then incomplete, and running out of clauses no longer means Refuted. *)
   fun resolution maxSteps f =
     let
-      (* Negate and convert to CNF *)
-      val negF = Not f
-      val skF = skolemize (toNNF negF)
-      (* strip any remaining All quantifiers (their vars become free) *)
       fun stripAll (All (_, f1)) = stripAll f1
         | stripAll f1 = f1
-      val matrix = stripAll skF
-      val rawClauses = toCNF matrix
-        handle Parse _ => [[Not f]]  (* fallback for parse error *)
-      (* Filter out tautological clauses; contradiction clauses become empty *)
-      val initClauses = List.mapPartial simplifyClauseOpt rawClauses
+      val matrix = stripAll (skolemize (Not (close f)))
 
-      (* counter for variable renaming *)
-      val counter = ref 0
+      exception Proved
+      exception OutOfSteps
+      val limit = budget maxSteps
+      val steps = ref 0
+      fun tick () =
+        if !steps >= limit then raise OutOfSteps else steps := !steps + 1
 
-      (* check for empty clause *)
-      fun hasEmpty cls = List.exists null cls
+      fun enqueue (n, c) [] = [(n, c)]
+        | enqueue (n, c) ((m, d) :: rest) =
+            if n < m then (n, c) :: (m, d) :: rest
+            else (m, d) :: enqueue (n, c) rest
 
-      (* Generate new clauses from current set *)
-      fun step clauses =
-        let
-          val n = length clauses
-          val newCls = ref []
-          val _ = List.app (fn i =>
-                    List.app (fn j =>
-                      let
-                        val pfx1 = "_r" ^ Int.toString (!counter) ^ "a_"
-                        val pfx2 = "_r" ^ Int.toString (!counter) ^ "b_"
-                        val _ = counter := !counter + 1
-                        val c1 = renameClause pfx1 (List.nth (clauses, i))
-                        val c2 = renameClause pfx2 (List.nth (clauses, j))
-                        val resolvents = resolveTwo c1 c2
-                        val factors1 = factor c1
-                        val factors2 = factor c2
-                        val all = resolvents @ factors1 @ factors2
-                        val simplified = List.mapPartial simplifyClauseOpt all
-                        val fresh = List.filter (fn c =>
-                                      not (isTautClause c) andalso
-                                      not (clauseIn c clauses) andalso
-                                      not (clauseIn c (!newCls))) simplified
-                      in newCls := !newCls @ fresh end)
-                    (List.tabulate (n, fn k => k)))
-                  (List.tabulate (n, fn k => k))
-        in !newCls end
+      val dropped = ref false
+      fun add sizeLimit (raw, (seen, waiting)) =
+        let val size = clauseSize sizeLimit raw
+        in
+          tick ();
+          if size > sizeLimit then (dropped := true; (seen, waiting))
+          else
+            ( steps := !steps + size div 50
+            ; case simplifyClauseOpt raw of
+                NONE => (seen, waiting)
+              | SOME [] => raise Proved
+              | SOME c =>
+                  (case insertClause c seen of
+                     NONE => (seen, waiting)
+                   | SOME seen' =>
+                       (seen', enqueue (clauseSize sizeLimit c, c) waiting)) )
+        end
 
-      fun loop steps clauses =
-        if hasEmpty clauses then Valid
-        else if steps > maxSteps then Unknown
-        else
-          let val new = step clauses
-          in
-            if null new then
-              (* Saturated without empty clause — check if initial clauses were
-                 satisfiable. Since we negated the goal, no empty clause means
-                 the negation is satisfiable, meaning original is not valid.
-                 Special case: if the initial set was empty (tautology) then Valid. *)
-              if null initClauses then Valid
-              else Refuted
-            else if hasEmpty new then Valid
-            else loop (steps + 1) (clauses @ new)
-          end
+      fun rename c =
+        List.map (mapLit (fn t =>
+          Rewrite.apply (List.map (fn x => (x, Rewrite.Var ("y" ^ x)))
+                                  (termFreeVars t)) t)) c
+
+      fun loop _ _ (_, []) = if !dropped then Unknown else Refuted
+        | loop sizeLimit active (seen, (_, c) :: waiting) =
+            let
+              val active' = rename c :: active
+              val add = add sizeLimit
+              val st = List.foldl add (seen, waiting) (factor c @ resolveEq c)
+              fun combine (d, st) =
+                List.foldl add st
+                  (resolveTwo c d @ paramodulate c d @ paramodulate d c)
+            in loop sizeLimit active' (List.foldl combine st active') end
     in
-      if null initClauses then Refuted  (* negated goal is trivially satisfiable (all clauses tautological) *)
-      else if hasEmpty initClauses then Valid  (* empty clause already present => goal proven *)
-      else loop 0 initClauses
+      (if clauseCount matrix > real limit then Unknown
+       else
+         let
+           val clauses = toCNF matrix
+           val largest = List.foldl Int.max 0
+                           (List.map (clauseSize 100000000) clauses)
+           val sizeLimit = 1000 + 4 * largest
+         in loop sizeLimit [] (List.foldl (add sizeLimit) (Empty, []) clauses) end)
+      handle Proved => Valid | OutOfSteps => Unknown
     end
 
   (* ------------------------------------------------------------------ isValid *)

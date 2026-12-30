@@ -1,8 +1,9 @@
 (* fol.sig
 
    First-order logic (FOL) in pure Standard ML: a parser, pretty-printer,
-   capture-avoiding substitution, and two independent validity provers that
-   must agree — analytic free-variable tableaux and resolution refutation.
+   capture-avoiding substitution, and two independent validity provers
+   that must not contradict each other — analytic tableaux and resolution
+   refutation, both with equality.
 
    Terms are the same shape as Rewrite.term (variables are lower-case-initial
    or listed explicitly; function/constant symbols are capitalized or declared
@@ -16,7 +17,8 @@
    DETERMINISM
    -----------
    No FFI, threads, wall-clock, or external RNG.  Skolem symbols use a fixed
-   naming scheme (`_sk0`, `_sk1`, …) derived only from structural position.
+   naming scheme (`_sk0`, `_sk1`, …) derived only from structural position,
+   skipping names that the formula already uses.
    Tableau branch ordering and resolution clause ordering are both fixed and
    deterministic, so the same inputs always produce the same outputs under
    MLton and Poly/ML.
@@ -32,8 +34,9 @@
    ---------------
    Terms:
        x, y, z   (lower-case-initial → variables)
-       f(t,...)  (function applications, upper-case or arbitrary with cap)
-       a, b      (constants = 0-ary applications; upper-case or declared)
+       f(t,...)  (function applications, upper-case or lower-case)
+       A, c()    (constants = 0-ary applications: a bare upper-case name, or
+                  any name followed by "()")
 
    Formulas (loosest to tightest binding):
        <->        biconditional (IFF)    right-associative
@@ -76,6 +79,7 @@ sig
 
   (* ------------------------------------------------------------------ parsing / printing *)
   val parse      : string -> form
+  (* Both raise Parse on malformed input, including trailing input. *)
   val parseTerm  : string -> term
 
   (* pretty-prints a formula in the concrete syntax above *)
@@ -91,31 +95,40 @@ sig
   val substForm  : string -> term -> form -> form
 
   (* ------------------------------------------------------------------ result type *)
-  (* Both provers are bounded and may time-out on the cap. *)
+  (* Both provers are bounded and may time-out on the cap. A maxSteps from 0 to
+     defaultCap allows defaultCap steps, a larger one that many, a negative one
+     none (the answer is then Unknown). *)
   datatype result = Valid | Refuted | Unknown
 
   (* ------------------------------------------------------------------ tableau prover *)
-  (* Free-variable analytic tableaux with unification closure.
+  (* In both provers a free variable stands for an arbitrary individual (the
+     universal closure of the formula is what is proved), the domain is not
+     empty, and `=` is true equality. *)
+
+  (* Analytic tableaux: universals are instantiated with the ground terms of
+     their branch, and branches are closed modulo their equations.
      `tableaux maxSteps form` returns Valid if a closed tableau is found within
-     maxSteps steps, Refuted if a counter-model is found (propositional core),
-     Unknown if the cap is hit.
-     For purely propositional inputs, Refuted is exact (never Unknown). *)
+     the step cap (counted over all branches), Refuted if a finite
+     counter-model is found, Unknown if the cap is hit first. Where the cap is
+     hit a second pass, with the same cap, looks for a counter-model by
+     using existing terms as witnesses. *)
   val tableaux   : int -> form -> result
 
   (* ------------------------------------------------------------------ resolution prover *)
   (* Resolution refutation: NNF -> prenex -> Skolemize -> CNF clauses ->
-     binary resolution + factoring.
-     Returns Valid (refutation found) / Refuted (model found) / Unknown (cap). *)
+     binary resolution + factoring + paramodulation + equality resolution.
+     Returns Valid (refutation found) / Refuted (saturated without one) /
+     Unknown (cap, or saturated only up to a bound on clause size). Every
+     initial clause and every inference is one step, a large one more. *)
   val resolution : int -> form -> result
 
   (* ------------------------------------------------------------------ combined interface *)
   (* Default step cap (used by the convenience wrappers). *)
   val defaultCap : int
 
-  (* `isValid f` runs both engines with defaultCap and returns Valid if both
-     agree, Refuted if both agree, Unknown if either returns Unknown or they
-     disagree (should not happen on well-behaved inputs — disagreement raises
-     in test mode). *)
+  (* `isValid f` runs both engines with defaultCap and returns the answer they
+     agree on, or the answer of one if the other returns Unknown. Unknown if
+     both do, or if they disagree (should not happen). *)
   val isValid : form -> result
 
   (* ------------------------------------------------------------------ Skolemization *)
@@ -126,7 +139,8 @@ sig
   (* NNF (negations pushed to atoms) *)
   val toNNF     : form -> form
 
-  (* Prenex normal form (all quantifiers out front) *)
+  (* Prenex normal form (all quantifiers out front). A bound variable whose name
+     is taken by a free variable or an earlier quantifier gets primes. *)
   val toPrenex  : form -> form
 
   (* CNF of a quantifier-free formula as a list of clauses (list of literals).
